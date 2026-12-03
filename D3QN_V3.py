@@ -7,50 +7,32 @@ warnings.simplefilter(action='ignore', category=FutureWarning)
 from ENV import ENV
 from keras import backend as K
 from keras.optimizers import RMSprop, Adam
-from keras.layers.convolutional import Conv2D
-from keras.utils.training_utils import multi_gpu_model
+from keras.layers import Conv2D
 from keras.models import Sequential ,load_model, Model
-from keras.backend.tensorflow_backend import set_session
 from keras.layers import Input, Dense, Flatten, Lambda, add
 from sensor_msgs.msg import LaserScan, Image, Imu
+from cv_bridge import CvBridge
 from gazebo_msgs.msg import ModelState, ModelStates
 from gazebo_msgs.srv import SetModelState
 from geometry_msgs.msg import Vector3Stamped, Twist
 from skimage.transform import resize
 from skimage.color import rgb2gray
 from collections import deque
-from PIL import Image as iimage
+
 
 import matplotlib
 import matplotlib.pyplot as plt
 import rospy
-import tensorflow as tf
+import tensorflow.compat.v1 as tf
+tf.compat.v1.disable_eager_execution()
 import scipy.misc
 import numpy as np
 import random
 import time
 import random
 import pickle
-import models
 import cv2
 import copy
-
-# load depth estimation model
-with tf.name_scope("predict"):    
-    height = 228
-    width = 304
-    channels = 3
-    batch_size = 1
-    input_node = tf.placeholder(tf.float32, shape=(None, height, width, channels))
-    model_data_path = './NYU_FCRN-checkpoint/NYU_FCRN.ckpt'
-
-    print('start create the session and model')
-    net = models.ResNet50UpProj({'data': input_node}, batch_size, 1, False)
-    config = tf.ConfigProto()
-    cnn_sess = tf.Session(config=config)
-    cnn_saver = tf.train.Saver()     
-    cnn_saver.restore(cnn_sess, model_data_path)
-    print('Finishied')
 
 laser = None
 velocity = None
@@ -58,47 +40,31 @@ vel = None
 theta = None
 pose = None
 orientation = None
-image = None
-depth_img = None
+callback_count = 0
+bridge = CvBridge()
+def GetEstimatedDepthObservation():
+    msg = rospy.wait_for_message('/estimated_depth', Image)
 
-def DepthCallBack(img):
-    global depth_img
-    depth_img = img.data
+    depth = bridge.imgmsg_to_cv2(
+        msg,
+        desired_encoding='32FC1'
+    )
+
+    depth = np.asarray(depth, dtype=np.float32)
+    center_depth = depth[64, 80]
+
+    if depth.shape != (128, 160):
+        raise ValueError(
+            f"Unexpected depth dimensions: {depth.shape}"
+        )
+
+    return depth
 
 def callback_laser(msg):    
     global laser
     laser = msg    
     laser = laser.ranges 
     
-def callback_camera(msg):
-    global image
-    image = np.frombuffer(msg.data, dtype=np.uint8)    
-    image = np.reshape(image, [480,640,3]) 
-    image = np.array(image)
-
-def GetDepthObservation(image):
-    width = 304
-    height = 228
-    
-    test_image = iimage.fromarray(image,'RGB')  
-    test_image = test_image.resize([width, height], iimage.ANTIALIAS)
-    test_image = np.array(test_image).astype('float32')
-    test_image = np.expand_dims(np.asarray(test_image), axis = 0)
-    pred = cnn_sess.run(net.get_output(), feed_dict={input_node: test_image})
-    pred = np.reshape(pred, [128,160])    
-    pred = np.array(pred, dtype=np.float32)
-        
-    pred[np.isnan(pred)] = 5.
-    pred = pred / 3.5
-    pred[pred > 1.0] = 1.0     
-        
-    return pred       
-
-def callback_laser(msg):    
-    global laser
-    laser = msg    
-    laser = laser.ranges 
-
 def crash_check(laser_data, velocity, theta, delta_depth):    
     laser_sensor = np.array(laser_data)
     laser_index = np.isinf(laser_sensor)
@@ -111,16 +77,17 @@ def crash_check(laser_data, velocity, theta, delta_depth):
     crash_reward = 0
     depth_reward = 0
     vel_reward = 0
-    depth_value = (np.min(laser_sensor) - 0.5) / 2.0       
+    depth_value = (np.min(laser_sensor)) / 2.0       
     
     # reward for zone 1
-    if depth_value >= 0.4:         
-        depth_reward = 0.4
+    if depth_value >= 0.5:         
+        depth_reward = 0.2* (velocity / 0.8)
         vel_flag = True        
         
     # reward for zone 2
-    else:                                
-        vel_factor = np.absolute(np.cos(velocity))
+    else:          
+        #maybe no absolute value?                      
+        vel_factor = np.cos(velocity)
         _depth_reward = depth_value * vel_factor + delta_depth
         depth_reward = np.min([0.4, _depth_reward])           
         vel_flag = False        
@@ -148,20 +115,27 @@ def crash_check(laser_data, velocity, theta, delta_depth):
 def depth_change(depth,_depth):
     laser = depth   # current depth
     _laser = _depth # previous depth  
-    eta = 0.2
+    eta = 0.35
     
     delta_depth = eta * np.sign(laser - _laser)
     return delta_depth
     
 def show_figure(image):
-    #show image using cv2    
-    #image = cv2.resize(image, (256*2, 320*2), interpolation=cv2.INTER_CUBIC)
-    cv2.imshow('input image', image)    
+    display_image = cv2.normalize(
+        image,
+        None,
+        0,
+        255,
+        cv2.NORM_MINMAX
+    )
+    display_image = display_image.astype(np.uint8)
+
+    cv2.imshow('input image', display_image)
     cv2.waitKey(1)
     
-    
+ 
 def state_callback(msg):
-    global velocity, pose, orientation, vel, theta
+    global velocity, pose, orientation, vel, theta, callback_count
     idx = msg.name.index("quadrotor")      
     
     pose = msg.pose[idx].position
@@ -172,17 +146,28 @@ def state_callback(msg):
     velocity_y = vel.linear.y    
     velocity = np.sqrt(velocity_x**2 + velocity_y**2)    
     theta = vel.angular.z
+    '''callback_count += 1
+    if callback_count % 30 == 0:
+        roll, pitch, yaw = env.quaternion_to_euler(
+            orientation.x,
+            orientation.y,
+            orientation.z,
+            orientation.w
+        )
+
+        print(f"Pitch: {pitch:.2f}° | Roll: {roll:.2f}°")
+    '''
 
 class D3QNAgent:
     def __init__(self, action_size):
         self.render = False
         self.load_model = False
         # state and size of actiojn
-        self.state_size = (128, 160 , 6)
+        self.state_size = (128, 160 , 8)
         self.action_size = action_size
         # D3QN hyperparameters
         self.epsilon = 1.0
-        self.epsilon_start, self.epsilon_end = 1.0, 0.0001
+        self.epsilon_start, self.epsilon_end = 1.0, 0.01
         self.exploration_steps = 100000
         self.epsilon_decay_step = (self.epsilon_start - self.epsilon_end) / self.exploration_steps
         self.batch_size = 16
@@ -190,30 +175,32 @@ class D3QNAgent:
         self.discount_factor = 0.99
         # Replay memory size, maximum: 50000
         # This could be changed depends on the RAM size of your computer
-        self.memory = deque(maxlen=50000)
+        self.memory = deque(maxlen=3000)
         self.no_op_steps = 5
         # Target network initialization
         # Build model using multi-GPU, if you want to train it with single-GPU changed the code
         # self.model = self.build_model()
         # self.target_model = self.build_model()
 
-        self.model = multi_gpu_model(self.build_model(), gpus = 2)
-        self.target_model = multi_gpu_model(self.build_model(), gpus = 2)
-        self.update_target_model()        
+        self.model = self.build_model()
+        self.target_model = self.build_model()
+        self.update_target_model()
         self.optimizer = self.optimizer()
 
         # Tensorboard settings
-        self.config = tf.ConfigProto()                
-        self.sess = tf.InteractiveSession(config=self.config)         
-        self.sess.run(tf.global_variables_initializer())
-        K.set_session(self.sess)    
+        self.config = tf.compat.v1.ConfigProto()
+        self.config.gpu_options.allow_growth = True
+
+        self.sess = tf.compat.v1.InteractiveSession(config=self.config)
+        tf.compat.v1.keras.backend.set_session(self.sess)
+        self.sess.run(tf.compat.v1.global_variables_initializer())  
 
         self.avg_q_max, self.avg_loss = 0, 0
         self.summary_placeholders, self.update_ops, self.summary_op =             self.setup_summary()
-        self.summary_writer = tf.summary.FileWriter('summary/D3QN', self.sess.graph)        
+        self.summary_writer = tf.compat.v1.summary.FileWriter('summary/D3QN', self.sess.graph)        
         
         if self.load_model:
-            self.model.load_weights("./save_model/D3QN.h5")
+            self.model.load_weights("./save_model/D3QN_V3_YOLO_15action_8frames_rew2.h5")
 
         
     # Defining optimizer to utilize Huber Loss function
@@ -231,11 +218,18 @@ class D3QNAgent:
         linear_part = error - quadratic_part
         loss = K.mean(0.5 * K.square(quadratic_part) + linear_part)
         
-        optimizer = Adam(lr=0.0001, epsilon=0.01)  
-        updates = optimizer.get_updates(self.model.trainable_weights, [], loss)
-        
-        train = K.function([self.model.input, a, y], [loss], updates=updates)
+        optimizer = RMSprop(learning_rate=0.00025)
+        gradients = K.gradients(loss, self.model.trainable_weights)
 
+        train_op = optimizer.apply_gradients(
+            zip(gradients, self.model.trainable_weights)
+        )
+
+        train = K.function(
+             [self.model.input, a, y],
+            [loss],
+            updates=[train_op]
+        )
         return train
 
 
@@ -253,7 +247,7 @@ class D3QNAgent:
         value = Dense(1, name = "value")(value_hidden)
         action_hidden = Dense(512, activation = 'relu', name = 'action_fc')(context)
         action = Dense(self.action_size, name = "action")(action_hidden)
-        action_mean = Lambda(lambda x: tf.reduce_mean(x, axis = 1, keepdims = True), name = 'action_mean')(action) 
+        action_mean = Lambda(lambda x: tf.compat.v1.reduce_mean(x, axis = 1, keepdims = True), name = 'action_mean')(action) 
         output = Lambda(lambda x: x[0] + x[1] - x[2], name = 'output')([action, value, action_mean])
         model = Model(inputs = input, outputs = output)
         model.summary()
@@ -277,10 +271,16 @@ class D3QNAgent:
 
     # Store samples in the order of [s,a,r,s'] into the replay memory
     def append_sample(self, history, action, reward, next_history, deads):
+        #Changed for memmory limits
+        history = np.asarray(history, dtype=np.float32)
+        next_history = np.asarray(next_history, dtype=np.float32)
         self.memory.append((history, action, reward, next_history, deads))
 
     # Train the model by using the ramdomly extracted samples in the replay-memory
     def train_model(self):
+        if len(self.memory) < self.batch_size:
+            return
+
         if self.epsilon > self.epsilon_end:
             self.epsilon -= self.epsilon_decay_step
 
@@ -321,23 +321,23 @@ class D3QNAgent:
         
     # store the reward and Q-value on every episode
     def setup_summary(self):
-        episode_total_reward = tf.Variable(0.)
-        episode_avg_max_q = tf.Variable(0.)
-        episode_duration = tf.Variable(0.)
-        episode_avg_loss = tf.Variable(0.)
+        episode_total_reward = tf.compat.v1.Variable(0.)
+        episode_avg_max_q = tf.compat.v1.Variable(0.)
+        episode_duration = tf.compat.v1.Variable(0.)
+        episode_avg_loss = tf.compat.v1.Variable(0.)
 
-        tf.summary.scalar('Total_Reward/Episode', episode_total_reward)
-        tf.summary.scalar('Average_Max_Q/Episode', episode_avg_max_q)
-        tf.summary.scalar('Duration/Episode', episode_duration)
-        tf.summary.scalar('Average_Loss/Episode', episode_avg_loss)
+        tf.compat.v1.summary.scalar('Total_Reward/Episode', episode_total_reward)
+        tf.compat.v1.summary.scalar('Average_Max_Q/Episode', episode_avg_max_q)
+        tf.compat.v1.summary.scalar('Duration/Episode', episode_duration)
+        tf.compat.v1.summary.scalar('Average_Loss/Episode', episode_avg_loss)
 
         summary_vars = [episode_total_reward, episode_avg_max_q,
                         episode_duration, episode_avg_loss]
-        summary_placeholders = [tf.placeholder(tf.float32) for _ in
+        summary_placeholders = [tf.compat.v1.placeholder(tf.float32) for _ in
                                 range(len(summary_vars))]
         update_ops = [summary_vars[i].assign(summary_placeholders[i]) for i in
                       range(len(summary_vars))]
-        summary_op = tf.summary.merge_all()
+        summary_op = tf.compat.v1.summary.merge_all()
         return summary_placeholders, update_ops, summary_op
 
 if __name__ == '__main__':
@@ -347,14 +347,17 @@ if __name__ == '__main__':
     # Class define
     env = ENV()   
     # Parameter setting for the simulation
-    agent = D3QNAgent(action_size = 8)
+    agent = D3QNAgent(action_size = 15)
     EPISODE = 100000    
     global_step = 0 
-    # Observe
-    rospy.Subscriber('/camera/rgb/image_raw', Image, callback_camera,queue_size = 5)    
+    action_counts = np.zeros(15, dtype=int)
+    random_count = 0
+    network_count = 0
+  
+    # Observe   
     rospy.Subscriber("/scan", LaserScan, callback_laser,queue_size = 5)
     rospy.Subscriber('gazebo/model_states', ModelStates, state_callback, queue_size= 5)      
-    rospy.Subscriber('/camera/depth/image_raw', Image, DepthCallBack,queue_size = 5)
+  
        
     # define command step
     rospy.sleep(2.)             
@@ -364,56 +367,81 @@ if __name__ == '__main__':
     e = 0
     image_steps = 0  
     collision_steps = 0
+    rospy.wait_for_message(
+        '/gazebo/model_states',
+        ModelStates
+    )   
+    while pose is None or orientation is None:
+        rospy.sleep(0.1)
     env.reset_sim(pose, orientation) 
 
     while e < EPISODE and not rospy.is_shutdown():
         e = e + 1        
         env.reset_sim(pose, orientation)     
         # get the initial state     
-        state = GetDepthObservation(image)
-        history = np.stack((state, state, state, state, state, state), axis = 2)                
-        history = np.reshape([history], (1,128,160,6))
+        state = GetEstimatedDepthObservation()
+        history = np.stack(
+            (state, state, state, state, state, state, state, state),
+            axis=2
+        )
+        history = np.reshape([history], (1,128,160,8))
         
-        laser_distance = np.zeros([1,2])
-        delta_depth = 0
+        previous_distance = None
+        
         step, score  = 0. ,0.
         done = False                    
                         
         while not done and not rospy.is_shutdown():  
             # wait for service
-            rospy.wait_for_message('/camera/rgb/image_raw', Image)
-            rospy.wait_for_message('/camera/depth/image_raw', Image)
+    
             rospy.wait_for_message('/gazebo/model_states', ModelStates)
             rospy.wait_for_message('/scan', LaserScan)           
-                
+        
             global_step = global_step + 1             
             step = step + 1                       
             
             # Receive the action command from the Q-network and do the action                        
-            [action, flag] = agent.get_action(history)                         
+            [action, flag] = agent.get_action(history)
+            action_counts[action] += 1
+
+            if flag:
+                random_count += 1
+            else:
+                network_count += 1                         
             env.Control(action)
             
             # Observe: get_reward
-            [done, reward, _depth, depth_value] = crash_check(laser, velocity, theta, delta_depth)         
-            delta_depth = depth_change(laser_distance[0], laser_distance[1])                                            
+            current_laser = np.array(laser)
+            current_laser[np.isinf(current_laser)] = 30
+            current_laser = current_laser[300:800]
+
+            current_distance = np.min(current_laser)
+
+            if previous_distance is None:
+                delta_depth = 0
+            else:
+                delta_depth = depth_change(current_distance, previous_distance)
+
+            [done, reward, _depth, depth_value] = crash_check(laser, velocity, theta, delta_depth)
+
+            previous_distance = current_distance
+
             
             # image preprocessing            
-            next_state = GetDepthObservation(image)
-            next_distance = _depth                      
+            next_state = GetEstimatedDepthObservation()                   
             
             show_figure(next_state)
             
             # image for collision check            
             next_state = np.reshape([next_state],(1,128,160,1))                        
-            next_history = np.append(next_state, history[:,:,:,:5],axis = 3)
-            laser_distance = np.append(next_distance, laser_distance[0])
+            next_history = np.append(next_state, history[:,:,:,:7],axis = 3)
 
             # Calculate the average_q_max
             agent.avg_q_max += np.amax(agent.model.predict(history)[0])                                                                                                
             agent.append_sample(history,action,reward,next_history, done)
             history = next_history
 
-            if e >= agent.no_op_steps:
+            if e > agent.no_op_steps:
                 agent.train_model()
             if global_step % agent.update_target_rate == 0:
                 agent.update_target_model()      
@@ -433,7 +461,9 @@ if __name__ == '__main__':
 
                 summary_str = agent.sess.run(agent.summary_op)
                 agent.summary_writer.add_summary(summary_str, e - agent.no_op_steps)
-               
+            print("Action counts:", action_counts)
+            print("Random actions:", random_count)
+            print("Network actions:", network_count)   
             print("episode: " + str(e), 
                   "score: " + str(score), 
                   " memory length: " + str(len(agent.memory)),
@@ -444,6 +474,9 @@ if __name__ == '__main__':
                   'step:' + str(step))
 
             agent.avg_q_max, agent.avg_loss = 0,0
+            action_counts[:] = 0
+            random_count = 0
+            network_count = 0
 
         if e % 50 == 0:
-            agent.model.save_weights("./save_model/D3QN_V3.h5")            
+            agent.model.save_weights("./save_model/D3QN_V3_YOLO_15action_8frames_rew2.h5")          

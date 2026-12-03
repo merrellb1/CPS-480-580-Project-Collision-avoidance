@@ -4,6 +4,13 @@
 ###########################################################################
 ###########################################################################
 from __future__ import print_function
+
+import sys
+import numpy as np
+
+# Load NumPy from the virtual environment before importing ROS packages.
+sys.path.append("/usr/lib/python3/dist-packages")
+
 from geometry_msgs.msg import Twist, Pose
 from sensor_msgs.msg import LaserScan, Image
 from cv_bridge import CvBridge, CvBridgeError
@@ -12,7 +19,6 @@ from gazebo_msgs.srv import SetModelState
 from gazebo_msgs.msg import ModelState
 
 import cv2
-import numpy as np
 import matplotlib.pyplot as plt
 import math
 import random
@@ -32,7 +38,16 @@ class ENV(object):
               
         self.twist = Twist()
         self.pose = Pose()                       
-        self.action_table = [0.5, 0.25, 0.03 , 0.3, -0.3, 0, -0.15, 0.15]                  
+        self.linear_velocities = [0.8, 0.4, 0.0]
+        self.angular_velocities = [-0.5, -0.25, 0.0, 0.25, 0.5]
+
+        self.action_table = [
+            (linear, angular)
+            for linear in self.linear_velocities
+            for angular in self.angular_velocities
+        ]
+
+        self.action_size = len(self.action_table)
         self.state = ModelState()
         self.state.model_name = 'quadrotor'
         self.state.reference_frame = 'world'        
@@ -62,19 +77,17 @@ class ENV(object):
         
         
     def Control(self,action):
-        if action < 3:
-            self.self_speed[0] = self.action_table[action]
-            self.self_speed[1] = 0
-        else:                    
-            self.self_speed[1] = self.action_table[action]
+        linear_velocity, angular_velocity = self.action_table[action]
 
-        self.twist.linear.x = self.self_speed[0]
+        self.twist.linear.x = linear_velocity
         self.twist.linear.y = 0.
         self.twist.linear.z = 0.
+
         self.twist.angular.x = 0.
         self.twist.angular.y = 0.
-        self.twist.angular.z = self.self_speed[1]
-        self.cmd_pub.publish(self.twist)                
+        self.twist.angular.z = angular_velocity
+
+        self.cmd_pub.publish(self.twist)      
     
     def euler_to_quaternion(self, yaw, pitch, roll):
 
@@ -145,17 +158,17 @@ class ENV(object):
 #                     [4.40, -8.01]
 #                     ]
         
-#         spawn_table = [[-26.48,6.65],[-18.62,-12.41],[-1.54,-22.16],[-19.89,-27]] # map b (indoor)
+        spawn_table = [[-26.48,6.65],[-18.62,-12.41],[-1.54,-22.16],[-19.89,-27]] # map b (indoor)
 #        spawn_table = [[26.75,30.14],[-25.33,-19.98],[-1.181,30.48],[10.99,-22.30],[19.23,30.83]]  #Map test_3
 #         spawn_table = [[-14.75, -13.34]] # Map test_2
-        spawn_table = [[0, 0]] # Map test_
+#       spawn_table = [[0, 0]] # Map test_
 #         spawn_table = [[-9.10, 34.95]] # Map test_2
 #         spawn_table = [[-36.20, -3.09], [-24.59, 2.25], [-21.00, -5.13], [-11.37, -0.64], [-2.44, -0.59], [5.04, -3.37],                               [-0.848, -7.81], [-37.99, 1.96]] # indoor environment_4_1
 #        spawn_table = [[-26.48,6.65],[-18.62,-12.41],[-1.54,-22.16],[-19.89,-27],[19.49,5.97],[20.45, -10.62],[20.76,-23.48]] 
 #         spawn_table = [[-24.5, -5.37],[-9.53, 9.62],[-5.53,26.08], [-13.54, 20.62], [-23.54, 23.62], [3.46, -1.37]] # map a
 #         spawn_table = [[0.67, 0.27], [-13.10, 14.02], [-14.38, -14.96], [14.06, -10.86], [29.35, -4.52], [47.32, 7.84], [46.99, -8.37]]
 
-        rand_indx = np.random.randint(1)
+        rand_indx = np.random.randint(len(spawn_table))
         
         ori_x = orientation.x
         ori_y = orientation.y
@@ -165,8 +178,9 @@ class ENV(object):
 #         pos_rand = np.random.randint(-150,150)
 #         pos_rand = 0
         
-        [yaw, pitch, roll] = self.quaternion_to_euler(ori_x, ori_y, ori_z, ori_w)              
-        [ori_x, ori_y, ori_z, ori_w] = self.euler_to_quaternion(0, 0, 0)        
+
+
+        [ori_x, ori_y, ori_z, ori_w] = self.euler_to_quaternion(0, 0, 0)      
                 
         self.state.pose.position.x = spawn_table[rand_indx][0] + np.random.randint(-1,1)
         self.state.pose.position.y = spawn_table[rand_indx][1] + np.random.randint(-1,1) 
@@ -182,5 +196,8 @@ class ENV(object):
         self.state.twist.angular.y = 0
         self.state.twist.angular.z = 0        
         self.self_speed = [0.03, 0.0]
-        ret = self.g_set_state(self.state)    
-        rospy.sleep(0.5)
+        ret = self.g_set_state(self.state)
+
+        # Allow Gazebo to settle after resetting the drone
+        self.stop()
+        rospy.sleep(2.0)

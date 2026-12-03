@@ -1,16 +1,33 @@
 #!/usr/bin/env python
 # coding: utf-8
 
-# In[4]:
-
-
 from __future__ import print_function
-from geometry_msgs.msg import Twist
-from std_msgs.msg import Empty
-from drone_control import PID
 
+import sys
 import numpy as np
+
+# Ensure NumPy loads from the virtual environment before ROS packages.
+sys.path.append("/usr/lib/python3/dist-packages")
+
+from geometry_msgs.msg import Twist, Pose
+from sensor_msgs.msg import LaserScan, Image
+from cv_bridge import CvBridge, CvBridgeError
+from keras.utils import to_categorical
+from gazebo_msgs.srv import SetModelState
+from gazebo_msgs.msg import ModelState
+
+import cv2
+import matplotlib.pyplot as plt
+import math
+import random
 import rospy
+import std_msgs.msg
+import select
+import termios
+import tty
+import time
+###########################################################################
+###########################################################################
 
 
 class environment():
