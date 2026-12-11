@@ -1,5 +1,5 @@
 # Collision-avoidance
-Towards Monocular Vision Based Collision Avoidance Using Deep Reinforcement Learning
+We based our class project on the paper: Towards Monocular Vision Based Collision Avoidance Using Deep Reinforcement Learning
 You could see the algorithm verification in real environment from [here](https://www.youtube.com/watch?v=oSQHCsvuE-8). No distance sensors are used. 
 The paper can be found in [here](https://www.sciencedirect.com/science/article/pii/S0957417422002111?via%3Dihub).
 
