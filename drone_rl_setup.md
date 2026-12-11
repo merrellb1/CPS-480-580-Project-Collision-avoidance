@@ -74,11 +74,9 @@ PY
 
 The script commands upward velocity (`linear.z = 0.5`) for two seconds, then continuously publishes zero velocity. Keep it running while the drone is being held at zero commanded velocity. This is a zero-velocity command, not a guarantee of altitude-hold or perfectly stable hovering; monitor the simulation.
 
-## Terminal 2: Start FCRN depth estimation
+## Terminal 2: Start YOLO depth estimation
 
 ``` bash
-conda deactivate
-source ~/CPS_580/yolo-depth-env/bin/activate
 
 source /opt/ros/noetic/setup.bash
 source ~/catkin_ws/devel/setup.bash
@@ -88,23 +86,19 @@ cd ~/CPS_580/CPS-480-580-Project-Collision-avoidance
 python yolo_depth_node.py
 ```
 
-The FCRN node: 1. Subscribes to `/camera/rgb/image_raw`. 2. Processes
-RGB images using the pretrained FCRN model. 3. Estimates depth from the
+The YOLO node: 1. Subscribes to `/camera/rgb/image_raw`. 2. Processes
+RGB images using the pretrained YOLO model. 3. Estimates depth from the
 camera images. 4. Publishes estimated depth to `/estimated_depth`.
 
-Pretrained checkpoint:
 
-`NYU_FCRN-checkpoint/NYU_FCRN.ckpt`
 
 ## Terminal 3: Start D3QN training
 
 ``` bash
-source ~/CPS_580/fcrn-clean-env/bin/activate
 
 source /opt/ros/noetic/setup.bash
 source ~/catkin_ws/devel/setup.bash
 
-export PYTHONPATH="$HOME/CPS_580/FCRN-DepthPrediction/tensorflow:$HOME/catkin_ws/devel/lib/python3/dist-packages:/opt/ros/noetic/lib/python3/dist-packages"
 
 cd ~/CPS_580/CPS-480-580-Project-Collision-avoidance
 
@@ -125,7 +119,7 @@ Run these commands in another terminal.
 rostopic hz /camera/rgb/image_raw
 ```
 
-### Check FCRN estimated depth
+### Check YOLO estimated depth
 
 ``` bash
 rostopic hz /estimated_depth
@@ -153,7 +147,7 @@ Press `Ctrl+C` to stop each rate check.
    RGB Camera      LiDAR
        |             |
        v             v
-      FCRN       Collision Check
+      YOLO       Collision Check
        |
        v
  Estimated Depth
@@ -168,24 +162,10 @@ Press `Ctrl+C` to stop each rate check.
       Gazebo
 ```
 
-**Important:** The D3QN receives estimated depth from FCRN, not actual
-LiDAR depth. LiDAR is retained as an auxiliary collision detector.
 
 ## Startup order
 
 1.  Start Gazebo in Terminal 1.
-2.  Start FCRN in Terminal 2.
+2.  Start YOLO in Terminal 2.
 3.  Start D3QN in Terminal 3.
 
-Do not run multiple D3QN instances simultaneously.
-
-## Current progress
-
--   [x] Gazebo launches with the custom sensor model.
--   [x] RGB camera is configured.
--   [x] FCRN depth estimation is working.
--   [x] D3QN implementation is configured.
--   [x] LiDAR self-interference was addressed by raising its mount to
-    `z=0.10`.
--   [ ] Verify that LiDAR detects actual obstacles.
--   [ ] Run and evaluate D3QN training.
