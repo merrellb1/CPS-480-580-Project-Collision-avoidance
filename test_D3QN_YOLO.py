@@ -37,8 +37,10 @@ LASER_TOPIC = "/scan"
 MODEL_STATES_TOPIC = "/gazebo/model_states"
 
 OUTPUT_DIR = "./test_results"
-CSV_PATH = os.path.join(OUTPUT_DIR, "D3QN_YOLO_test_results.csv")
-
+CSV_PATH = os.path.join(
+    OUTPUT_DIR,
+    os.path.splitext(os.path.basename(sys.argv[1]))[0] + "_evaluation.csv"
+)
 # This must match the action ordering used in ENV.py and during training:
 # linear velocity is the outer loop; angular velocity is the inner loop.
 LINEAR_VELOCITIES = [0.8, 0.4, 0.0]
@@ -155,49 +157,52 @@ def get_lidar_minimum(scan):
 # ---------------------------------------------------------------------------
 # Reward / termination logic retained from the original Gazebo test script
 # ---------------------------------------------------------------------------
-
 def crash_check(laser_data, velocity, theta, delta_depth):
-    laser_sensor = np.asarray(laser_data, dtype=np.float32).copy()
-    laser_sensor[np.isinf(laser_sensor)] = 30.0
-    laser_sensor[np.isnan(laser_sensor)] = 30.0
-    laser_sensor = laser_sensor[300:800]
+    laser_sensor = np.array(laser_data)
+    laser_index = np.isinf(laser_sensor)
+    laser_sensor[laser_index] = 30
+    laser_sensor = np.array(laser_sensor[300:800])
 
     done = False
     vel_flag = False
 
-    depth_value = (float(np.min(laser_sensor)) - 0.5) / 2.0
+    depth_value = np.min(laser_sensor) / 2.0
 
     # Zone 1 reward
-    if depth_value >= 0.4:
-        depth_reward = 0.4
+    if depth_value >= 0.5:
+        depth_reward = 0.2 * (velocity / 0.8)
         vel_flag = True
+
+    # Zone 2 reward
     else:
-        # Retained as in the supplied original test script.
-        vel_factor = np.absolute(np.cos(velocity))
-        depth_reward = min(0.4, depth_value * vel_factor + delta_depth)
+        vel_factor = np.cos(velocity)
+        _depth_reward = depth_value * vel_factor + delta_depth
+        depth_reward = np.min([0.4, _depth_reward])
         vel_flag = False
 
-    # Collision threshold retained from the original script.
-    if float(np.min(laser_sensor)) <= 0.6:
+    # Collision reward
+    if np.min(laser_sensor) <= 0.6:
         done = True
         vel_flag = False
 
+    # Velocity reward
     if done:
         reward = -1.0
     else:
         if vel_flag:
-            velocity_reward = velocity * np.cos(theta) * 0.2
+            vel_reward = velocity * np.cos(theta) * 0.2
         else:
-            velocity_reward = 0.0
-        reward = depth_reward + velocity_reward
+            vel_reward = 0
 
-    return done, float(reward), float(np.min(laser_sensor)), float(depth_value)
+        reward = depth_reward + vel_reward
+
+    return done, reward, np.min(laser_sensor), depth_value
 
 
-def depth_change(current_distance, previous_distance):
-    eta = 0.2
-    return eta * np.sign(current_distance - previous_distance)
-
+def depth_change(depth, previous_depth):
+    eta = 0.35
+    delta_depth = eta * np.sign(depth - previous_depth)
+    return delta_depth
 
 # ---------------------------------------------------------------------------
 # D3QN inference model
@@ -288,6 +293,9 @@ def main():
 
     rospy.init_node("test_d3qn_yolo", anonymous=True)
 
+    # Reproduce the same randomized spawn sequence for A and B.
+    np.random.seed(42)
+
     env = ENV()
     agent = TestAgent(action_size=ACTION_SIZE)
     agent.load_model(checkpoint_path)
@@ -343,9 +351,10 @@ def main():
 
             # Start the 8-frame state with the first post-reset depth frame.
             first_frame = get_fresh_depth()
-            history = deque(
-                [first_frame.copy() for _ in range(STATE_FRAMES)],
-                maxlen=STATE_FRAMES
+            history = np.repeat(
+                first_frame[:, :, np.newaxis],
+                STATE_FRAMES,
+                axis=2
             )
 
             episode_reward = 0.0
@@ -353,24 +362,21 @@ def main():
             lidar_minima = []
             collision = False
             steps = 0
-            previous_lidar_min = get_lidar_minimum(
-                rospy.wait_for_message(LASER_TOPIC, LaserScan, timeout=10.0).ranges
-            )
+            previous_lidar_min = None
             delta_depth = 0.0
 
             rospy.loginfo("Starting evaluation episode %d" % episode)
 
             while not rospy.is_shutdown() and steps < MAX_STEPS_PER_EPISODE:
                 # HxWx8, then batch dimension: 1x128x160x8
-                state = np.stack(list(history), axis=2)
-                state = np.expand_dims(state, axis=0).astype(np.float32)
+                state = np.expand_dims(history, axis=0).astype(np.float32)
 
                 action = agent.get_action(state)
                 action_counts[action] += 1
                 linear_velocity, angular_velocity = EXPECTED_ACTION_TABLE[action]
 
                 # Inspect the latest YOLO estimated-depth frame in the state.
-                latest_depth = history[-1]
+                latest_depth = history[:, :, 0]
 
                 # Use the center region to reduce the influence of image-edge artifacts.
                 center_depth = latest_depth[32:96, 40:120]
@@ -403,14 +409,28 @@ def main():
                 velocity = model_velocity if model_velocity is not None else 0.0
                 yaw_rate = model_yaw_rate if model_yaw_rate is not None else 0.0
 
+                min_lidar = get_lidar_minimum(scan_msg.ranges)
+
+                if previous_lidar_min is None:
+                    delta_depth = 0.0
+                else:
+                    delta_depth = depth_change(min_lidar, previous_lidar_min)
+
                 done, reward, min_lidar, _ = crash_check(
                     scan_msg.ranges, velocity, yaw_rate, delta_depth
                 )
 
-                delta_depth = depth_change(min_lidar, previous_lidar_min)
                 previous_lidar_min = min_lidar
 
-                history.append(next_frame)
+                next_history = np.concatenate(
+                    [
+                        next_frame[:, :, np.newaxis],
+                        history[:, :, :STATE_FRAMES - 1]
+                    ],
+                    axis=2
+                )
+
+                history = next_history
                 episode_reward += reward
                 lidar_minima.append(min_lidar)
                 steps += 1

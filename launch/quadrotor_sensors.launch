@@ -13,10 +13,10 @@
     <node name="spawn_obstacle_environment"
       pkg="gazebo_ros"
       type="spawn_model"
-      args="-sdf -file $(env HOME)/CPS_580/CPS-480-580-Project-Collision-avoidance/model_editor_models/indoor/model.sdf -model indoor"
+      args="-sdf -file $(env HOME)/CPS_580/CPS-480-580-Project-Collision-avoidance/model_editor_models/test_map_3/model.sdf -model test_map_3"
       output="screen"/>
 
-    <!-- Spawn our custom quadrotor -->
+    <!-- Spawn our custom quadrotor --> 
     <include file="$(find hector_quadrotor_gazebo)/launch/spawn_quadrotor.launch">
         <arg name="model" value="$(env HOME)/CPS_580/CPS-480-580-Project-Collision-avoidance/models/quadrotor_with_sensors.gazebo.xacro"/>
         <arg name="x" value="0.0"/>

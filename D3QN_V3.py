@@ -64,52 +64,55 @@ def callback_laser(msg):
     global laser
     laser = msg    
     laser = laser.ranges 
-    
-def crash_check(laser_data, velocity, theta, delta_depth):    
+def crash_check(laser_data, velocity, theta, delta_depth):
     laser_sensor = np.array(laser_data)
     laser_index = np.isinf(laser_sensor)
     laser_sensor[laser_index] = 30
-    laser_sensor = np.array(laser_sensor[300:800])    
+    laser_sensor = np.array(laser_sensor[300:800])
     done = False
     vel_flag = False
-    zone_1_flag = False    
-    
+    zone_1_flag = False
+
     crash_reward = 0
     depth_reward = 0
     vel_reward = 0
-    depth_value = (np.min(laser_sensor)) / 2.0       
-    
-    # reward for zone 1
-    if depth_value >= 0.5:         
-        depth_reward = 0.2* (velocity / 0.8)
-        vel_flag = True        
-        
-    # reward for zone 2
-    else:          
-        #maybe no absolute value?                      
+
+    # Relative distance to the closest obstacle (Eq. 11)
+    depth_value = np.min(laser_sensor) / 2.0
+
+    # Zone I
+    if depth_value >= 0.5:
+        depth_reward = 0.4
+        vel_flag = True
+        zone_1_flag = True
+
+    # Zone II
+    else:
         vel_factor = np.cos(velocity)
-        _depth_reward = depth_value * vel_factor + delta_depth
-        depth_reward = np.min([0.4, _depth_reward])           
-        vel_flag = False        
-        
-    # reward for crash
-    if np.min(laser_sensor) <= 0.6:
-        done = True                
+        depth_reward = np.min([
+            0.4,
+            depth_value * vel_factor + delta_depth
+        ])
         vel_flag = False
-    
-    # reward for velocity
+
+    # Collision check
+    if np.min(laser_sensor) <= 0.6:
+        done = True
+        vel_flag = False
+        crash_reward = -1.0
+        depth_reward = 0
+        vel_reward = 0
+
+    # Velocity reward (Zone I only)
     else:
         if vel_flag:
-            vel_reward = velocity * np.cos(theta)* 0.2                
-            
+            vel_reward = velocity * np.cos(theta) * 0.2
         else:
-            vel_reward = 0            
-    # select reward
-    if done:
-        reward = -1.0
-    else:
-        reward = depth_reward + vel_reward  
-    
+            vel_reward = 0
+
+    # Total reward
+    reward = crash_reward + depth_reward + vel_reward
+
     return done, reward, np.min(laser_sensor), depth_value
 
 def depth_change(depth,_depth):
@@ -168,7 +171,7 @@ class D3QNAgent:
         # D3QN hyperparameters
         self.epsilon = 1.0
         self.epsilon_start, self.epsilon_end = 1.0, 0.01
-        self.exploration_steps = 100000
+        self.exploration_steps = 10000
         self.epsilon_decay_step = (self.epsilon_start - self.epsilon_end) / self.exploration_steps
         self.batch_size = 16
         self.update_target_rate = 10000
@@ -200,7 +203,7 @@ class D3QNAgent:
         self.summary_writer = tf.compat.v1.summary.FileWriter('summary/D3QN', self.sess.graph)        
         
         if self.load_model:
-            self.model.load_weights("./save_model/D3QN_V3_YOLO_15action_8frames_rew2.h5")
+            self.model.load_weights("./save_model/D3QN_V3_YOLO_15action_8frames_rew3.h5")
 
         
     # Defining optimizer to utilize Huber Loss function
@@ -479,4 +482,4 @@ if __name__ == '__main__':
             network_count = 0
 
         if e % 50 == 0:
-            agent.model.save_weights("./save_model/D3QN_V3_YOLO_15action_8frames_rew2.h5")          
+            agent.model.save_weights("./save_model/D3QN_V3_YOLO_15action_8frames_rew3.h5")          
